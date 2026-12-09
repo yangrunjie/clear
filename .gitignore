@@ -1,0 +1,10 @@
+*.log
+*.tmp
+*.bak
+*~
+.cache/
+.tmp/
+tmp/
+Thumbs.db
+Desktop.ini
+.DS_Store

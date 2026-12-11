@@ -3,10 +3,13 @@ param(
     [Parameter(Mandatory)]
     [string] $Root,
 
-    [Parameter(Mandatory)]
-    [string[]] $LiteralPath,
+    [string[]] $LiteralPath = @(),
+
+    [string] $PathFile,
 
     [string[]] $KeepPath = @(),
+
+    [switch] $Json,
 
     [switch] $Apply
 )
@@ -17,11 +20,94 @@ $comparison = [StringComparison]::OrdinalIgnoreCase
 function Get-LocalPath {
     param([string] $Path)
 
-    if ($Path -notmatch '^[A-Za-z]:[\\/][^:*?"<>|]*$') {
+    if ([string]::IsNullOrWhiteSpace($Path) -or $Path -notmatch '^[A-Za-z]:[\\/][^:*?"<>|]*$') {
         throw "需要本机盘符下的绝对路径：$Path"
     }
 
     return [IO.Path]::GetFullPath($Path)
+}
+
+function Test-AllowedCloudReparsePoint {
+    param([string] $Path)
+
+    # 盘符根目录若带重解析点属性，保守拦截。
+    $trimmed = $Path.TrimEnd('\')
+    if ($trimmed.Length -le 2) {
+        return $false
+    }
+
+    if (-not ('ChatArtifactReparse' -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using ComTypes = System.Runtime.InteropServices.ComTypes;
+
+public static class ChatArtifactReparse
+{
+    private static readonly IntPtr InvalidHandleValue = new IntPtr(-1);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WIN32_FIND_DATAW
+    {
+        public uint dwFileAttributes;
+        public ComTypes.FILETIME ftCreationTime;
+        public ComTypes.FILETIME ftLastAccessTime;
+        public ComTypes.FILETIME ftLastWriteTime;
+        public uint nFileSizeHigh;
+        public uint nFileSizeLow;
+        public uint dwReserved0;
+        public uint dwReserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string cFileName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+        public string cAlternateFileName;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr FindFirstFileW(string fileName, out WIN32_FIND_DATAW findFileData);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool FindClose(IntPtr findFileHandle);
+
+    public static bool TryGetReparseTag(string path, out uint tag)
+    {
+        tag = 0;
+        WIN32_FIND_DATAW data;
+        IntPtr handle = FindFirstFileW(path, out data);
+        if (handle == InvalidHandleValue)
+        {
+            return false;
+        }
+
+        try
+        {
+            const uint fileAttributeReparsePoint = 0x00000400;
+            if ((data.dwFileAttributes & fileAttributeReparsePoint) == 0)
+            {
+                return false;
+            }
+            tag = data.dwReserved0;
+            return true;
+        }
+        finally
+        {
+            FindClose(handle);
+        }
+    }
+}
+"@
+    }
+
+    [uint32] $tag = 0
+    if (-not [ChatArtifactReparse]::TryGetReparseTag($trimmed, [ref] $tag)) {
+        return $false
+    }
+
+    # 仅放行 Windows Cloud Files (OneDrive Files On-Demand) 占位符标记：
+    # IO_REPARSE_TAG_CLOUD (0x9000001A) 及 _1 ~ _F (0x9000101A ~ 0x9000F01A)。
+    # 符号链接、目录联接、挂载点、AppExecLink 及未知重解析点一律拦截。
+    return (($tag -band 0xFFFF0FFF) -eq 0x9000001A)
 }
 
 function Assert-NoReparsePoint {
@@ -35,9 +121,12 @@ function Assert-NoReparsePoint {
     }
 
     foreach ($currentPath in $ancestors) {
-        $item = Get-Item -LiteralPath $currentPath -Force
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw "路径含重解析点，已跳过：$currentPath"
+        $item = Get-Item -LiteralPath $currentPath -Force -ErrorAction SilentlyContinue
+        if ($null -eq $item) {
+            throw "路径不存在或已被移动：$currentPath"
+        }
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and -not (Test-AllowedCloudReparsePoint $currentPath)) {
+            throw "路径含符号链接、挂载点或不受支持的重解析点，已跳过：$currentPath"
         }
     }
 }
@@ -46,14 +135,17 @@ function Get-RecyclableItem {
     param([string] $Path)
 
     Assert-NoReparsePoint $Path
-    $item = Get-Item -LiteralPath $Path -Force
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item) {
+        throw "目标不存在或已被移动：$Path"
+    }
     if ($item.PSIsContainer) {
         $directories = [Collections.Generic.Stack[string]]::new()
         $directories.Push($Path)
         while ($directories.Count -gt 0) {
             foreach ($child in Get-ChildItem -LiteralPath ($directories.Pop()) -Force) {
-                if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                    throw "待回收目录内存在重解析点：$($child.FullName)"
+                if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -and -not (Test-AllowedCloudReparsePoint $child.FullName)) {
+                    throw "待回收目录内存在符号链接、挂载点或不受支持的重解析点：$($child.FullName)"
                 }
                 if ($child.PSIsContainer) {
                     $directories.Push($child.FullName)
@@ -62,6 +154,38 @@ function Get-RecyclableItem {
         }
     }
     return $item
+}
+
+function Read-PathFile {
+    param([string] $FilePath)
+
+    $resolved = Get-LocalPath $FilePath
+    Assert-NoReparsePoint $resolved
+    $fileItem = Get-Item -LiteralPath $resolved -Force -ErrorAction SilentlyContinue
+    if ($null -eq $fileItem -or $fileItem.PSIsContainer) {
+        throw "路径清单不是有效文件：$resolved"
+    }
+
+    $raw = [IO.File]::ReadAllText($resolved, [Text.UTF8Encoding]::new($false))
+    $trimmed = $raw.TrimStart([char]0xFEFF).Trim()
+    if ([string]::IsNullOrWhiteSpace($trimmed)) {
+        return @()
+    }
+
+    if ($trimmed.StartsWith('[')) {
+        $parsed = ConvertFrom-Json -InputObject $trimmed
+        return @($parsed | ForEach-Object { [string]$_ })
+    }
+
+    return @(
+        $trimmed -split "\r?\n" |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    )
+}
+
+if ($Apply -and [Threading.Thread]::CurrentThread.ApartmentState -ne [Threading.ApartmentState]::STA) {
+    throw "回收操作需要 STA 线程，请使用 powershell.exe -NoProfile -Sta 启动。"
 }
 
 $rootPath = Get-LocalPath $Root
@@ -76,17 +200,42 @@ if (-not (Test-Path -LiteralPath $rootPath -PathType Container)) {
     throw "回收范围不是文件夹：$rootPath"
 }
 
-$rootPrefix = $rootPath + '\'
-$protectedPaths = foreach ($path in $KeepPath) {
-    (Get-LocalPath $path).TrimEnd('\')
-}
-$targetPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$rawTargets = [Collections.Generic.List[string]]::new()
 foreach ($path in $LiteralPath) {
+    if (-not [string]::IsNullOrWhiteSpace($path)) {
+        $rawTargets.Add($path)
+    }
+}
+if (-not [string]::IsNullOrWhiteSpace($PathFile)) {
+    foreach ($path in (Read-PathFile $PathFile)) {
+        if (-not [string]::IsNullOrWhiteSpace($path)) {
+            $rawTargets.Add($path)
+        }
+    }
+}
+if ($rawTargets.Count -eq 0) {
+    throw "请通过 -LiteralPath 或 -PathFile 至少提供一个待回收路径。"
+}
+
+$rootPrefix = $rootPath + '\'
+$protectedPaths = @(foreach ($path in $KeepPath) {
+    if ([string]::IsNullOrWhiteSpace($path)) {
+        continue
+    }
+    $resolvedKeep = (Get-LocalPath $path).TrimEnd('\')
+    if ($null -ne (Get-Item -LiteralPath $resolvedKeep -Force -ErrorAction SilentlyContinue)) {
+        Assert-NoReparsePoint $resolvedKeep
+    }
+    $resolvedKeep
+})
+
+$targetPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($path in $rawTargets) {
     [void]$targetPaths.Add((Get-LocalPath $path).TrimEnd('\'))
 }
 
 # 先检查整批路径。允许同批传入目录与其子项，只回收最外层目标。
-$targets = foreach ($path in $targetPaths) {
+$targets = @(foreach ($path in $targetPaths) {
     if (-not $path.StartsWith($rootPrefix, $comparison)) {
         throw "目标超出回收范围或等于范围根目录：$path"
     }
@@ -103,7 +252,7 @@ $targets = foreach ($path in $targetPaths) {
         continue
     }
     Get-RecyclableItem $path
-}
+})
 
 if ($Apply -and -not ('ChatArtifactRecycle' -as [type])) {
     # 只绑定 Shell 的 RecycleItem。它返回回收站中的目标对象。
@@ -179,7 +328,7 @@ public static class ChatArtifactRecycle
 "@
 }
 
-foreach ($target in $targets) {
+$results = @(foreach ($target in $targets) {
     $status = '预览'
     $detail = ''
     if ($Apply) {
@@ -203,4 +352,16 @@ foreach ($target in $targets) {
         Status = $status
         Detail = $detail
     }
+})
+
+if ($Json) {
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    ConvertTo-Json -InputObject @($results) -Depth 3
+}
+else {
+    $results
+}
+
+if ($Apply -and ($results | Where-Object { $_.Status -ne '已回收' })) {
+    exit 1
 }
